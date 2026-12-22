@@ -19,14 +19,17 @@
 mod decode;
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 
+use neo::frp::{self, Behavior, Sink, Time};
 use neo::prelude::*;
-use neo::{Cx, CursorIcon, DrawCx, Event, EventCx, Image, Key, KeyEvent, Limits, Point, PointerButton, Proxy, Rect, Size, Status, Widget};
+use neo::{Cx, CursorIcon, DrawCx, Event, EventCx, Image, Inputs, Key, KeyEvent, Limits, Outputs, Point, PointerButton, Reactive, Rect, Size, Status, Widget};
+use neo_desktop::control::Commands;
 use neo_desktop::fs::{has_extension, human_size, move_to_trash, natural_cmp, reveal, IMAGE_EXTENSIONS};
-use neo_desktop::control::{Commands, Control};
+use neo_desktop::reactive::Shared;
 use neo_desktop::ui::notice;
-use neo_desktop::Desktop;
+use neo_desktop::{Desktop, DesktopMsg};
 use serde_json::json;
 
 use decode::Decoded;
@@ -103,28 +106,9 @@ impl View {
     }
 }
 
-struct Photos {
-    desktop: Desktop,
-    /// Its commands, and the keys, rules and hooks of the settings files.
-    control: Control<Msg>,
-    /// The pictures in the folder, in the order Files shows them.
-    files: Vec<PathBuf>,
-    index: usize,
-    current: Option<Decoded>,
-    /// The path being read, so a slow answer for another picture is dropped.
-    loading: Option<PathBuf>,
-    error: Option<String>,
-    view: View,
-    /// Which frame of an animation is showing, and whether it is playing.
-    frame: usize,
-    playing: bool,
-    viewer: Size,
-    status: Option<(Tone, String)>,
-    proxy: Option<Proxy<Msg>>,
-}
-
 #[derive(Clone, Debug)]
 enum Msg {
+    /// A picture was read on its own thread.
     Loaded(PathBuf, Result<Decoded, String>),
     Step(isize),
     View(View),
@@ -135,15 +119,12 @@ enum Msg {
     Turn(u8),
     Reveal,
     Trash,
-    /// Time for the animation's next frame.
-    Advance,
     PlayPause,
     /// Show this picture, or the first of this folder, with the others
     /// beside it to walk through.
     Open(PathBuf),
-    Poll,
     /// The Settings entry and panel every Neo app has.
-    Desktop(neo_desktop::DesktopMsg),
+    Desktop(DesktopMsg),
 }
 
 /// What Photos can be asked to do by name: from a key in its settings
@@ -185,209 +166,406 @@ fn siblings(path: &Path) -> (Vec<PathBuf>, usize) {
     (files, index)
 }
 
-impl Photos {
-    fn new(path: Option<PathBuf>) -> Self {
-        let (files, index) = path.as_deref().map(siblings).unwrap_or_default();
-        Self { desktop: Desktop::load(), control: Control::new(commands()), files, index, current: None, loading: None, error: None, view: View::FIT, frame: 0, playing: true, viewer: Size::new(800.0, 500.0), status: None, proxy: None }
+/// The pictures in the folder, in the order Files shows them, and which
+/// one is showing: a fold over the walk through them.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Folder {
+    files: Vec<PathBuf>,
+    index: usize,
+}
+
+/// A move through the folder.
+#[derive(Clone, Debug)]
+enum Walk {
+    Step(isize),
+    /// A picture or folder was opened: the pictures beside it.
+    Open(Vec<PathBuf>, usize),
+    /// This picture is in the Trash now.
+    Removed(PathBuf),
+}
+
+impl Folder {
+    fn at(path: Option<&Path>) -> Self {
+        let (files, index) = path.map(siblings).unwrap_or_default();
+        Self { files, index }
     }
 
     fn path(&self) -> Option<&PathBuf> {
         self.files.get(self.index)
     }
 
+    /// The folder after `walk`, and whether a picture is to be read for it.
+    fn walked(&self, walk: &Walk) -> (Folder, bool) {
+        let mut f = self.clone();
+        match walk {
+            Walk::Step(by) => {
+                if f.files.len() <= 1 {
+                    return (f, false);
+                }
+                let n = f.files.len() as isize;
+                f.index = (f.index as isize + by).rem_euclid(n) as usize;
+            }
+            Walk::Open(files, index) => (f.files, f.index) = (files.clone(), *index),
+            Walk::Removed(path) => {
+                f.files.retain(|p| p != path);
+                f.index = f.index.min(f.files.len().saturating_sub(1));
+            }
+        }
+        (f, true)
+    }
+}
+
+/// The picture on screen and the one being read: a fold over the reads
+/// asked for and the answers that come back from their threads.
+#[derive(Clone, Debug, Default)]
+struct Picture {
+    current: Option<Rc<Decoded>>,
+    /// The path being read, so a slow answer for another picture is dropped.
+    loading: Option<PathBuf>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum Read {
+    /// Start reading this picture, or show none. The one on screen stays
+    /// until the new one is ready, unless `clear` (it went to the Trash).
+    Start { path: Option<PathBuf>, clear: bool },
+    /// What reading a picture gave.
+    Answer(PathBuf, Result<Decoded, String>),
+}
+
+impl Picture {
     fn image_size(&self) -> Size {
         self.current.as_ref().map_or(Size::ZERO, |d| Size::new(d.image.width() as f32, d.image.height() as f32))
     }
 
-    /// Starts reading the current picture. The one on screen stays until
-    /// the new one is ready.
-    fn load(&mut self) {
-        let Some(path) = self.path().cloned() else {
-            self.current = None;
-            self.loading = None;
-            return;
-        };
-        self.loading = Some(path.clone());
-        self.error = None;
-        match self.proxy.clone() {
-            Some(proxy) => {
-                std::thread::spawn(move || {
-                    let result = decode::decode(&path);
-                    proxy.send(Msg::Loaded(path, result));
-                });
+    /// Whether `path` is the answer waited for.
+    fn awaits(&self, path: &Path) -> bool {
+        self.loading.as_deref() == Some(path)
+    }
+
+    fn step(&self, read: Read) -> Picture {
+        let mut p = self.clone();
+        match read {
+            Read::Start { path: None, .. } => {
+                p.current = None;
+                p.loading = None;
             }
-            None => {
-                let result = decode::decode(&path);
-                self.update(Msg::Loaded(path, result));
+            Read::Start { path: Some(path), clear } => {
+                if clear {
+                    p.current = None;
+                }
+                p.loading = Some(path);
+                p.error = None;
             }
+            Read::Answer(path, result) => {
+                if !p.awaits(&path) {
+                    return p;
+                }
+                p.loading = None;
+                match result {
+                    Ok(decoded) => p.current = Some(Rc::new(decoded)),
+                    Err(e) => {
+                        p.current = None;
+                        p.error = Some(e);
+                    }
+                }
+            }
+        }
+        p
+    }
+}
+
+/// A change to how the picture sits.
+#[derive(Clone, Copy, Debug)]
+enum Look {
+    Set(View),
+    Viewer(Size),
+    Zoom(f32),
+    Fit,
+    Actual,
+    Turn(u8),
+    /// A new picture is showing: it fits again.
+    Fresh,
+}
+
+impl View {
+    /// The view after `look`, for a picture of `image` pixels in a viewer
+    /// of `viewer`.
+    fn looked(self, look: Look, image: Size, viewer: Size) -> View {
+        match look {
+            Look::Set(v) => v.clamped(image, viewer),
+            Look::Viewer(s) => self.clamped(image, s),
+            Look::Zoom(factor) => self.zoomed(factor, Point::ZERO, image, viewer),
+            Look::Fit => View { scale: None, pan: Point::ZERO, ..self },
+            Look::Actual => View { scale: Some(1.0), ..self }.clamped(image, viewer),
+            Look::Turn(by) => View { turns: (self.turns + by) % 4, pan: Point::ZERO, ..self }.clamped(image, viewer),
+            Look::Fresh => View::FIT,
         }
     }
 }
 
-impl App for Photos {
-    type Message = Msg;
+/// Where an animation is: how long it had played when it was last
+/// paused or started, and since when it has played on. Which frame shows
+/// is a behavior of time worked out from this.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Clock {
+    at: Time,
+    elapsed: f64,
+    playing: bool,
+}
 
-    fn title(&self) -> String {
-        match self.path().and_then(|p| p.file_name()) {
-            Some(name) => format!("{} — Photos", name.to_string_lossy()),
-            None => "Photos".into(),
+impl Clock {
+    const START: Clock = Clock { at: 0.0, elapsed: 0.0, playing: true };
+
+    /// How long the animation has played, at `t`.
+    fn played(&self, t: Time) -> f64 {
+        self.elapsed + if self.playing { (t - self.at).max(0.0) } else { 0.0 }
+    }
+
+    fn toggled(&self, t: Time) -> Clock {
+        Clock { at: t, elapsed: self.played(t), playing: !self.playing }
+    }
+}
+
+/// The frame showing once an animation whose frames stay up for `delays`
+/// seconds has played for `played` seconds, round and round.
+fn frame_at(delays: &[f64], played: f64) -> usize {
+    let total: f64 = delays.iter().sum();
+    if delays.is_empty() || total <= 0.0 {
+        return 0;
+    }
+    let mut left = played.rem_euclid(total);
+    for (i, d) in delays.iter().enumerate() {
+        if left < *d {
+            return i;
         }
+        left -= d;
     }
+    delays.len() - 1
+}
 
-    fn window(&self) -> WindowSettings {
-        WindowSettings { size: Size::new(1040.0, 720.0), min_size: Some(Size::new(480.0, 360.0)), app_id: Some("org.neo.Photos".into()), ..Default::default() }
-    }
-
-    fn app_menu(&self) -> Vec<MenuEntry<Msg>> {
-        self.desktop.app_menu(Msg::Desktop)
-    }
-
-    fn theme(&self, system: Scheme) -> Theme {
-        self.desktop.theme(system)
-    }
-
-    fn start(&mut self, proxy: Proxy<Msg>) {
-        self.control.start(proxy.clone());
-        self.proxy = Some(proxy);
-        self.load();
-    }
-
-    fn subscriptions(&self) -> Vec<Subscription<Msg>> {
-        let mut subs = vec![Desktop::subscription(Msg::Poll)];
-        // Each frame says how long it stays up; the timer follows it.
-        if self.playing
-            && let Some(frame) = self.current.as_ref().and_then(|d| d.frames.get(self.frame))
-        {
-            subs.push(Subscription::every(frame.delay, Msg::Advance));
-        }
-        subs
-    }
-
-    fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
-        if let Some(m) = self.control.on_key(k, None) {
-            return Some(m);
-        }
-        match &k.key {
-            Key::Left | Key::PageUp => Some(Msg::Step(-1)),
-            Key::Right | Key::PageDown | Key::Space => Some(Msg::Step(1)),
-            Key::Delete => Some(Msg::Trash),
-            Key::Backspace if k.modifiers.command() => Some(Msg::Trash),
-            Key::Character(c) => match c.as_str() {
-                "+" | "=" => Some(Msg::Zoom(STEP)),
-                "-" | "_" => Some(Msg::Zoom(1.0 / STEP)),
-                "0" => Some(Msg::Fit),
-                "1" => Some(Msg::Actual),
-                "r" => Some(Msg::Turn(if k.modifiers.shift { 3 } else { 1 })),
-                "p" => Some(Msg::PlayPause),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn update(&mut self, m: Msg) {
-        match m {
-            Msg::Advance => {
-                if let Some(d) = &self.current
-                    && !d.frames.is_empty()
-                {
-                    self.frame = (self.frame + 1) % d.frames.len();
-                }
-            }
-            Msg::PlayPause => self.playing = !self.playing,
-            Msg::Loaded(path, result) => {
-                self.frame = 0;
-                self.playing = true;
-                if self.loading.as_ref() != Some(&path) {
-                    return;
-                }
-                self.loading = None;
-                self.view = View::FIT;
-                match result {
-                    Ok(decoded) => {
-                        self.control.emit("opened", json!({ "path": path, "width": decoded.width, "height": decoded.height, "frames": decoded.frames.len() }));
-                        self.current = Some(decoded);
-                    }
-                    Err(e) => {
-                        self.control.emit("unreadable", json!({ "path": path, "error": e }));
-                        self.current = None;
-                        self.error = Some(e);
-                    }
-                }
-            }
-            Msg::Step(by) => {
-                if self.files.len() > 1 {
-                    let n = self.files.len() as isize;
-                    self.index = (self.index as isize + by).rem_euclid(n) as usize;
-                    self.status = None;
-                    self.load();
-                }
-            }
-            Msg::View(v) => self.view = v.clamped(self.image_size(), self.viewer),
-            Msg::ViewerSize(s) => {
-                self.viewer = s;
-                self.view = self.view.clamped(self.image_size(), s);
-            }
-            Msg::Zoom(factor) => self.view = self.view.zoomed(factor, Point::ZERO, self.image_size(), self.viewer),
-            Msg::Fit => self.view = View { scale: None, pan: Point::ZERO, ..self.view },
-            Msg::Actual => self.view = View { scale: Some(1.0), ..self.view }.clamped(self.image_size(), self.viewer),
-            Msg::Turn(by) => self.view = View { turns: (self.view.turns + by) % 4, pan: Point::ZERO, ..self.view }.clamped(self.image_size(), self.viewer),
-            Msg::Reveal => {
-                if let Some(p) = self.path() {
-                    let _ = reveal(p);
-                }
-            }
-            Msg::Trash => {
-                let Some(path) = self.path().cloned() else { return };
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                match move_to_trash(&path) {
-                    Ok(_) => {
-                        self.control.emit("trashed", json!({ "path": path }));
-                        self.files.remove(self.index);
-                        self.index = self.index.min(self.files.len().saturating_sub(1));
-                        self.current = None;
-                        self.load();
-                        self.status = Some((Tone::Good, format!("Moved {name} to the Trash.")));
-                    }
-                    Err(e) => self.status = Some((Tone::Bad, format!("Could not move {name} to the Trash: {e}"))),
-                }
-            }
-            Msg::Desktop(m) => {
-                self.desktop.update(m);
-            }
-            Msg::Open(path) => {
-                let path = std::path::absolute(&path).unwrap_or(path);
-                if !path.exists() {
-                    self.status = Some((Tone::Bad, format!("{} does not exist.", path.display())));
-                    return;
-                }
-                (self.files, self.index) = siblings(&path);
-                self.status = None;
-                self.load();
-            }
-            Msg::Poll => {
-                self.desktop.poll();
-                self.control.poll();
-                if let Some(e) = self.control.take_failure() {
-                    self.status = Some((Tone::Bad, e));
-                }
-            }
-        }
-    }
-
-    fn view(&self) -> Element<Msg> {
-        self.desktop.with_settings(self.content(), "Photos Settings", Msg::Desktop, vec![])
-    }
+/// Photos, as it starts.
+struct Photos {
+    desktop: Desktop,
+    folder: Folder,
 }
 
 impl Photos {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self { desktop: Desktop::load(), folder: Folder::at(path.as_deref()) }
+    }
+}
+
+/// What a running Photos shows, for tests and snapshots to look at.
+#[cfg_attr(not(test), allow(dead_code))]
+struct Running {
+    folder: Behavior<Folder>,
+    picture: Behavior<Picture>,
+    view: Behavior<View>,
+    clock: Behavior<Clock>,
+    /// The frame of an animation showing: a behavior of time while it plays.
+    frame: Behavior<usize>,
+    shared: Shared<Msg>,
+}
+
+fn only<T: Clone + 'static>(event: &frp::Event<Msg>, f: impl Fn(Msg) -> Option<T> + 'static) -> frp::Event<T> {
+    event.filter_map(f)
+}
+
+impl Reactive for Photos {
+    type Message = Msg;
+    type Handle = Running;
+
+    fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, Running) {
+        let shared = Shared::with(&io, self.desktop, commands(), only(&io.ui, |m| if let Msg::Desktop(d) = m { Some(d) } else { None }));
+        let ui = &io.ui;
+
+        // Opening a path reads its folder when it is asked for; one that is
+        // not there says so instead.
+        let opened = only(ui, |m| if let Msg::Open(p) = m { Some(p) } else { None }).map(|path| {
+            let path = std::path::absolute(&path).unwrap_or(path);
+            if path.exists() { Ok(siblings(&path)) } else { Err(format!("{} does not exist.", path.display())) }
+        });
+
+        // Trashing is done after the moment it is asked for, and what came
+        // of it is an event of its own.
+        let trashed_sink = Sink::<(PathBuf, Result<(), String>)>::new();
+        let trashed = trashed_sink.event();
+
+        // The walk through the folder, and the folder: a fold over it.
+        let walk = only(ui, |m| if let Msg::Step(by) = m { Some(Walk::Step(by)) } else { None })
+            .merge(&opened.filter_map(|r| r.ok()).map(|(files, index)| Walk::Open(files, index)))
+            .merge(&trashed.filter_map(|(path, r)| r.ok().map(|()| Walk::Removed(path))));
+        let folder = walk.fold(self.folder, |f, w| f.walked(&w).0);
+
+        // A picture is read when the app starts and whenever the walk lands
+        // on another; one that went to the Trash leaves the screen at once.
+        let reads = io
+            .started
+            .snapshot(&folder, |_, f| Read::Start { path: f.path().cloned(), clear: false })
+            .merge(&walk.snapshot(&folder, |w, f| {
+                let (next, go) = f.walked(&w);
+                go.then(|| Read::Start { path: next.path().cloned(), clear: matches!(w, Walk::Removed(_)) })
+            }).filter_map(|r| r));
+        let answers = only(ui, |m| if let Msg::Loaded(path, r) = m { Some((path, r)) } else { None });
+        let picture = reads.merge(&answers.map(|(path, r)| Read::Answer(path, r))).fold(Picture::default(), |p, r| p.step(r));
+        // The answer waited for, as opposed to a slow one for a picture
+        // since walked past.
+        let accepted = answers.snapshot(&picture, |(path, r), p| p.awaits(&path).then_some((path, r))).filter_map(|a| a);
+
+        // Each read is done on a thread of its own, which answers through
+        // the proxy the app was started with.
+        let proxy = io.started.map(Some).hold(None);
+        reads
+            .filter_map(|r| if let Read::Start { path: Some(path), .. } = r { Some(path) } else { None })
+            .listen(move |path| {
+                if let Some(proxy) = proxy.sample() {
+                    std::thread::spawn(move || {
+                        let result = decode::decode(&path);
+                        proxy.send(Msg::Loaded(path, result));
+                    });
+                }
+            })
+            .forever();
+        only(ui, |m| matches!(m, Msg::Trash).then_some(()))
+            .snapshot(&folder, |(), f| f.path().cloned())
+            .filter_map(|p| p)
+            .listen(move |path| {
+                let result = move_to_trash(&path).map(|_| ()).map_err(|e| e.to_string());
+                trashed_sink.send((path, result));
+            })
+            .forever();
+        only(ui, |m| matches!(m, Msg::Reveal).then_some(()))
+            .snapshot(&folder, |(), f| f.path().cloned())
+            .filter_map(|p| p)
+            .listen(|path| {
+                let _ = reveal(&path);
+            })
+            .forever();
+
+        // What happened, for `neo watch` and hooks.
+        shared.emit(&accepted.filter_map(|(path, r)| r.ok().map(|d| (path, d))), "opened", |(path, d)| json!({ "path": path, "width": d.width, "height": d.height, "frames": d.frames.len() }));
+        shared.emit(&accepted.filter_map(|(path, r)| r.err().map(|e| (path, e))), "unreadable", |(path, e)| json!({ "path": path, "error": e }));
+        shared.emit(&trashed.filter_map(|(path, r)| r.ok().map(|()| path)), "trashed", |path| json!({ "path": path }));
+
+        // How the picture sits: a fold over the changes to it, each worked
+        // out for the picture and the viewer as they are.
+        let viewer_sizes = only(ui, |m| if let Msg::ViewerSize(s) = m { Some(s) } else { None });
+        let viewer = viewer_sizes.hold(Size::new(800.0, 500.0));
+        let looks = only(ui, |m| match m {
+            Msg::View(v) => Some(Look::Set(v)),
+            Msg::ViewerSize(s) => Some(Look::Viewer(s)),
+            Msg::Zoom(f) => Some(Look::Zoom(f)),
+            Msg::Fit => Some(Look::Fit),
+            Msg::Actual => Some(Look::Actual),
+            Msg::Turn(by) => Some(Look::Turn(by)),
+            _ => None,
+        })
+        .merge(&accepted.map(|_| Look::Fresh));
+        let sizes = picture.map(|p| p.image_size()).zip(&viewer, |image, viewer| (image, viewer));
+        let view = looks.snapshot(&sizes, |look, (image, viewer)| (look, image, viewer)).fold(View::FIT, |v, (look, image, viewer)| v.looked(look, image, viewer));
+
+        // An animation plays from each answer that comes, and pauses and
+        // plays again when asked; the frame showing is a behavior of time
+        // while it plays, so frames are drawn only then.
+        let restarts = answers.map(|_| None);
+        let toggles = only(ui, |m| matches!(m, Msg::PlayPause).then_some(Some(())));
+        let clock = restarts.merge(&toggles).snapshot(&io.time, |r, t| (r, t)).fold(Clock::START, |c, (toggle, t)| match toggle {
+            Some(()) => c.toggled(t),
+            None => Clock { at: t, ..Clock::START },
+        });
+        let delays: Behavior<Rc<[f64]>> = picture.map(|p| p.current.as_ref().map(|d| d.frames.iter().map(|f| f.delay.as_secs_f64()).collect()).unwrap_or_else(|| Rc::from([])));
+        let time = io.time.clone();
+        let frame = clock
+            .zip(&delays, move |c, delays| {
+                if c.playing && !delays.is_empty() {
+                    time.map(move |t| frame_at(&delays, c.played(t)))
+                } else {
+                    Behavior::constant(frame_at(&delays, c.played(0.0)))
+                }
+            })
+            .switch();
+        let playing = clock.map(|c| c.playing);
+
+        // What is said under the picture: what the last walk, trash or key
+        // came to.
+        let control = shared.control.clone();
+        let failures = shared.poll.delay().filter_map(move |()| control.with(|c| c.take_failure())).map(|e| Some((Tone::Bad, e)));
+        let status = walk
+            .snapshot(&folder, |w, f| matches!(w, Walk::Step(_)) && f.walked(&w).1)
+            .filter_map(|moved| moved.then_some(None))
+            .merge(&opened.map(|r| r.err().map(|e| (Tone::Bad, e))))
+            .merge(&trashed.map(|(path, r)| {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                Some(match r {
+                    Ok(()) => (Tone::Good, format!("Moved {name} to the Trash.")),
+                    Err(e) => (Tone::Bad, format!("Could not move {name} to the Trash: {e}")),
+                })
+            }))
+            .merge(&failures)
+            .hold(None);
+
+        let screen = folder
+            .zip(&picture, |folder, picture| (folder, picture))
+            .zip(&view.zip(&viewer, |v, s| (v, s)), |a, b| (a, b))
+            .zip(&frame.zip(&playing, |f, p| (f, p)), |a, b| (a, b))
+            .zip(&status, |(((folder, picture), (view, viewer)), (frame, playing)), status| Screen { folder, picture, view, viewer, frame, playing, status });
+        let content = screen.map(|s| s.content());
+
+        let mut out = Outputs::new(shared.with_settings(&content, "Photos Settings", Msg::Desktop));
+        out.title = folder.map(|f| match f.path().and_then(|p| p.file_name()) {
+            Some(name) => format!("{} — Photos", name.to_string_lossy()),
+            None => "Photos".into(),
+        });
+        out.window = WindowSettings { size: Size::new(1040.0, 720.0), min_size: Some(Size::new(480.0, 360.0)), app_id: Some("org.neo.Photos".into()), ..Default::default() };
+        out.on_key = shared.on_key(keys);
+        shared.dress(&mut out, &io, Msg::Desktop);
+        (out, Running { folder, picture, view, clock, frame, shared })
+    }
+}
+
+/// Photos' own keys, for a press no widget and no binding took.
+fn keys(k: &KeyEvent) -> Option<Msg> {
+    match &k.key {
+        Key::Left | Key::PageUp => Some(Msg::Step(-1)),
+        Key::Right | Key::PageDown | Key::Space => Some(Msg::Step(1)),
+        Key::Delete => Some(Msg::Trash),
+        Key::Backspace if k.modifiers.command() => Some(Msg::Trash),
+        Key::Character(c) => match c.as_str() {
+            "+" | "=" => Some(Msg::Zoom(STEP)),
+            "-" | "_" => Some(Msg::Zoom(1.0 / STEP)),
+            "0" => Some(Msg::Fit),
+            "1" => Some(Msg::Actual),
+            "r" => Some(Msg::Turn(if k.modifiers.shift { 3 } else { 1 })),
+            "p" => Some(Msg::PlayPause),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Everything the window shows, at one moment.
+struct Screen {
+    folder: Folder,
+    picture: Picture,
+    view: View,
+    viewer: Size,
+    frame: usize,
+    playing: bool,
+    status: Option<(Tone, String)>,
+}
+
+impl Screen {
     /// The window's content, which the settings panel goes over.
     fn content(&self) -> Element<Msg> {
-        let has = self.current.is_some();
-        let animated = self.current.as_ref().is_some_and(|d| !d.frames.is_empty());
-        let many = self.files.len() > 1;
+        let current = self.picture.current.as_deref();
+        let has = current.is_some();
+        let animated = current.is_some_and(|d| !d.frames.is_empty());
+        let many = self.folder.files.len() > 1;
+        let path = self.folder.path();
         let tool = |glyph, m: Msg, enabled: bool| icon_button(glyph, 34.0).kind(ButtonKind::Ghost).on_press_maybe(enabled.then_some(m));
-        let scale = self.view.scale_in(self.image_size(), self.viewer);
+        let scale = self.view.scale_in(self.picture.image_size(), self.viewer);
         let zoom_label = if has { format!("{:.0}%", scale * 100.0) } else { "—".into() };
         let toolbar = row()
             .spacing(4.0)
@@ -407,18 +585,18 @@ impl Photos {
             .push(tool(icons::ROTATE_CCW, Msg::Turn(3), has))
             .push(tool(icons::ROTATE_CW, Msg::Turn(1), has))
             .push(Space::new(8.0, 0.0))
-            .push(tool(icons::FOLDER_SEARCH, Msg::Reveal, self.path().is_some()))
-            .push(tool(icons::TRASH_2, Msg::Trash, self.path().is_some()));
+            .push(tool(icons::FOLDER_SEARCH, Msg::Reveal, path.is_some()))
+            .push(tool(icons::TRASH_2, Msg::Trash, path.is_some()));
 
-        let body: Element<Msg> = match (&self.current, &self.error) {
+        let body: Element<Msg> = match (current, &self.picture.error) {
             (Some(d), _) => Element::new(Viewer { image: d.frames.get(self.frame).map_or(&d.image, |f| &f.image).clone(), view: self.view }),
             (None, Some(e)) => message(icons::IMAGE_OFF, "This picture can't be shown", e.clone()),
-            (None, None) if self.loading.is_some() => message(icons::IMAGE, "Opening…", String::new()),
+            (None, None) if self.picture.loading.is_some() => message(icons::IMAGE, "Opening…", String::new()),
             (None, None) => message(icons::IMAGES, "No picture open", "Open a picture from Files, or start Photos with a file or folder.".into()),
         };
 
         let mut info = Vec::new();
-        if let (Some(d), Some(p)) = (&self.current, self.path()) {
+        if let (Some(d), Some(p)) = (current, path) {
             info.push(format!("{} × {}", d.width, d.height));
             if !d.frames.is_empty() {
                 info.push(if d.truncated { format!("first {} frames", d.frames.len()) } else { format!("{} frames", d.frames.len()) });
@@ -427,8 +605,8 @@ impl Photos {
                 info.push(human_size(meta.len()));
             }
         }
-        if !self.files.is_empty() {
-            info.push(format!("{} of {}", self.index + 1, self.files.len()));
+        if !self.folder.files.is_empty() {
+            info.push(format!("{} of {}", self.folder.index + 1, self.folder.files.len()));
         }
         let mut status = row().spacing(12.0).align(Align::Center).width(Length::Fill).padding([16.0, 8.0]).push(text(info.join("  ·  ")).role(TextRole::Caption).tone(Tone::Muted)).push(Space::fill_x());
         if let Some((tone, msg)) = &self.status {
@@ -563,7 +741,7 @@ fn main() {
         eprintln!("neo-photos: {} does not exist", p.display());
         std::process::exit(2);
     }
-    if let Err(e) = neo::run(Photos::new(path)) {
+    if let Err(e) = neo::run_reactive(Photos::new(path)) {
         eprintln!("neo-photos: {e}");
         std::process::exit(1);
     }
@@ -589,8 +767,22 @@ fn sample(width: u32, height: u32) -> image::RgbaImage {
     })
 }
 
+fn harness(app: Photos) -> neo::testing::ReactiveHarness<Photos> {
+    neo::testing::reactive(app, Size::new(1040.0, 720.0)).expect("GPU")
+}
+
+/// Waits for the picture being read on its thread.
+fn wait_for_picture(h: &mut neo::testing::ReactiveHarness<Photos>) {
+    for _ in 0..100 {
+        if h.app().handle().picture.sample().loading.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.advance(std::time::Duration::from_millis(20));
+    }
+}
+
 fn snapshots(dir: PathBuf) {
-    use neo::testing::Harness;
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
     let pictures = std::env::temp_dir().join(format!("neo-photos-snapshot-{}", std::process::id()));
     std::fs::create_dir_all(&pictures).expect("create sample dir");
@@ -600,19 +792,13 @@ fn snapshots(dir: PathBuf) {
     for (name, scheme, zoomed) in [("photos-fit", neo_desktop::SchemePref::Light, false), ("photos-zoomed", neo_desktop::SchemePref::Dark, true)] {
         let mut app = Photos::new(Some(pictures.join("Hills at noon.png")));
         app.desktop.appearance.scheme = scheme;
-        let mut h = Harness::new(app, Size::new(1040.0, 720.0)).expect("GPU");
+        let mut h = harness(app);
         // Decoding happens on a thread; wait for its answer.
-        for _ in 0..100 {
-            if h.app().current.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            h.advance(std::time::Duration::from_millis(20));
-        }
+        wait_for_picture(&mut h);
         h.render(1.0);
         if zoomed {
-            h.app_mut().update(Msg::Actual);
-            h.app_mut().update(Msg::Turn(1));
+            h.app_mut().send(Msg::Actual);
+            h.app_mut().send(Msg::Turn(1));
         }
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 1.0).expect("write png");
@@ -681,29 +867,50 @@ mod tests {
         assert_eq!(View { pan: Point::new(40.0, 40.0), ..View::FIT }.clamped(IMAGE, VIEWER).pan, Point::ZERO, "a picture that fits stays centred");
     }
 
-    #[test]
-    fn animations_step_through_their_frames_and_pause() {
+    /// A two-frame GIF, the first up 50 ms and the second 300 ms.
+    fn gif(dir: &Path) -> PathBuf {
         use image::codecs::gif::GifEncoder;
+        let path = dir.join("spin.gif");
+        let mut encoder = GifEncoder::new(std::fs::File::create(&path).unwrap());
+        for (shade, ms) in [(0u8, 50), (128, 300)] {
+            encoder.encode_frame(image::Frame::from_parts(image::RgbaImage::from_pixel(6, 6, image::Rgba([shade, 0, 0, 255])), 0, 0, image::Delay::from_numer_denom_ms(ms, 1))).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn which_frame_shows_is_a_behavior_of_time_while_it_plays() {
         let dir = std::env::temp_dir().join(format!("neo-photos-play-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("spin.gif");
-        {
-            let mut encoder = GifEncoder::new(std::fs::File::create(&path).unwrap());
-            for (shade, ms) in [(0u8, 50), (128, 300)] {
-                encoder.encode_frame(image::Frame::from_parts(image::RgbaImage::from_pixel(6, 6, image::Rgba([shade, 0, 0, 255])), 0, 0, image::Delay::from_numer_denom_ms(ms, 1))).unwrap();
-            }
-        }
-        let mut app = Photos::new(Some(path));
-        app.load();
-        let timer = |a: &Photos| a.subscriptions().iter().map(|s| s.period).find(|p| *p != std::time::Duration::from_millis(750));
-        assert_eq!(timer(&app), Some(std::time::Duration::from_millis(50)), "the first frame's own delay");
-        app.update(Msg::Advance);
-        assert_eq!((app.frame, timer(&app)), (1, Some(std::time::Duration::from_millis(300))));
-        app.update(Msg::Advance);
-        assert_eq!(app.frame, 0, "the animation loops");
-        app.update(Msg::PlayPause);
-        assert_eq!(timer(&app), None, "paused: no timer");
+        let mut h = harness(Photos::new(Some(gif(&dir))));
+        wait_for_picture(&mut h);
+        let (frame, clock) = (h.app().handle().frame.clone(), h.app().handle().clock.clone());
+        let started = clock.sample().at;
+        // Each frame stays up for its own delay, and the animation loops.
+        assert_eq!(frame.sample_at(started + 0.01), 0);
+        assert_eq!(frame.sample_at(started + 0.06), 1, "the first frame's own delay");
+        assert_eq!(frame.sample_at(started + 0.34), 1);
+        assert_eq!(frame.sample_at(started + 0.36), 0, "the animation loops");
+        assert!(frame.moving(started), "playing: frames are drawn");
+        // Paused, it holds the frame it was on, and asks for no frames.
+        h.app_mut().send(Msg::PlayPause);
+        let paused = clock.sample();
+        assert!(!paused.playing);
+        let held = frame.sample();
+        assert_eq!(frame.sample_at(paused.at + 10.0), held);
+        assert!(!frame.moving(paused.at + 10.0), "paused: no frames");
+        // Played again, it goes on from where it was.
+        h.app_mut().send(Msg::PlayPause);
+        let again = clock.sample();
+        assert!(again.playing && (again.elapsed - paused.elapsed).abs() < 1e-9);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn frames_follow_their_delays() {
+        let delays = [0.05, 0.3];
+        assert_eq!([0.0, 0.049, 0.05, 0.349, 0.35, 0.7].map(|t| frame_at(&delays, t)), [0, 0, 1, 1, 0, 0]);
+        assert_eq!(frame_at(&[], 3.0), 0, "a still picture");
     }
 
     #[test]
@@ -714,18 +921,52 @@ mod tests {
         for name in ["shot10.png", "shot2.png", "Shot1.PNG", "notes.txt"] {
             sample(8, 8).save_with_format(dir.join(name), image::ImageFormat::Png).unwrap();
         }
-        let mut app = Photos::new(Some(dir.join("shot2.png")));
-        let names = |a: &Photos| a.files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert_eq!(names(&app), ["Shot1.PNG", "shot2.png", "shot10.png"], "pictures only, in natural order");
-        assert_eq!(app.index, 1);
-        app.load();
-        assert_eq!(app.current.as_ref().map(|d| d.width), Some(8));
-        app.update(Msg::Step(1));
-        assert_eq!(app.index, 2);
-        app.update(Msg::Step(1));
-        assert_eq!(app.index, 0, "stepping past the end wraps round");
+        let app = Photos::new(Some(dir.join("shot2.png")));
+        let names = |f: &Folder| f.files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&app.folder), ["Shot1.PNG", "shot2.png", "shot10.png"], "pictures only, in natural order");
+        assert_eq!(app.folder.index, 1);
+        let mut h = harness(app);
+        wait_for_picture(&mut h);
+        let folder = h.app().handle().folder.clone();
+        assert_eq!(h.app().handle().picture.sample().current.map(|d| d.width), Some(8));
+        h.app_mut().send(Msg::Step(1));
+        assert_eq!(folder.sample().index, 2);
+        assert_eq!(h.title(), "shot10.png — Photos");
+        h.app_mut().send(Msg::Step(1));
+        assert_eq!(folder.sample().index, 0, "stepping past the end wraps round");
         // Opening the folder itself starts at its first picture.
-        assert_eq!(Photos::new(Some(dir.clone())).index, 0);
+        assert_eq!(Photos::new(Some(dir.clone())).folder.index, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_answer_waited_for_is_shown_and_said() {
+        let dir = std::env::temp_dir().join(format!("neo-photos-answer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.png", "b.png"] {
+            sample(8, 8).save_with_format(dir.join(name), image::ImageFormat::Png).unwrap();
+        }
+        let mut h = harness(Photos::new(Some(dir.join("a.png"))));
+        wait_for_picture(&mut h);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app().handle().shared.control.with(|c| c.watch(tx));
+        let picture = h.app().handle().picture.clone();
+        h.app_mut().send(Msg::Zoom(4.0));
+        assert!(h.app().handle().view.sample().scale.is_some());
+        // While b is read, a slow answer for a is dropped.
+        h.app_mut().send(Msg::Step(1));
+        assert_eq!(picture.sample().loading.as_deref(), Some(dir.join("b.png").as_path()));
+        h.app_mut().send(Msg::Loaded(dir.join("a.png"), Err("late".into())));
+        assert!(picture.sample().error.is_none() && picture.sample().loading.is_some());
+        wait_for_picture(&mut h);
+        // The answer for b fits it again, and is said to have happened.
+        assert_eq!(h.app().handle().view.sample(), View::FIT);
+        let said: Vec<String> = rx.try_iter().collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("photos.opened") && said[0].contains("b.png"), "{said:?}");
+        h.app_mut().send(Msg::Open(dir.join("missing.png")));
+        assert_eq!(picture.sample().current.map(|d| d.width), Some(8), "a path that is not there changes nothing but the status");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
