@@ -24,8 +24,10 @@ use std::time::Instant;
 use neo::prelude::*;
 use neo::{Cx, CursorIcon, DrawCx, Event, EventCx, Image, Key, KeyEvent, Limits, Point, PointerButton, Proxy, Rect, Size, Status, Widget};
 use neo_desktop::fs::{has_extension, human_size, move_to_trash, natural_cmp, reveal, IMAGE_EXTENSIONS};
+use neo_desktop::control::{Commands, Control};
 use neo_desktop::ui::notice;
 use neo_desktop::Desktop;
+use serde_json::json;
 
 use decode::Decoded;
 
@@ -103,6 +105,8 @@ impl View {
 
 struct Photos {
     desktop: Desktop,
+    /// Its commands, and the keys, rules and hooks of the settings files.
+    control: Control<Msg>,
     /// The pictures in the folder, in the order Files shows them.
     files: Vec<PathBuf>,
     index: usize,
@@ -134,9 +138,36 @@ enum Msg {
     /// Time for the animation's next frame.
     Advance,
     PlayPause,
+    /// Show this picture, or the first of this folder, with the others
+    /// beside it to walk through.
+    Open(PathBuf),
     Poll,
     /// The Settings entry and panel every Neo app has.
     Desktop(neo_desktop::DesktopMsg),
+}
+
+/// What Photos can be asked to do by name: from a key in its settings
+/// file, a hook, or `neo run photos.…`.
+fn commands() -> Commands<Msg> {
+    Commands::new("neo-photos", "photos")
+        .with("open", "PATH", "Shows the picture at PATH, or the first picture of the folder PATH, with the pictures beside it to walk through.", |a| Ok(Msg::Open(a.path(0)?)))
+        .add("next", "Shows the next picture in the folder.", || Msg::Step(1))
+        .add("previous", "Shows the picture before this one in the folder.", || Msg::Step(-1))
+        .with("step", "N", "Moves N pictures on through the folder, or back if N is negative.", |a| Ok(Msg::Step(a.number(0)? as isize)))
+        .add("zoom.in", "Magnifies the picture a step.", || Msg::Zoom(STEP))
+        .add("zoom.out", "Shrinks the picture a step.", || Msg::Zoom(1.0 / STEP))
+        .with("zoom", "FACTOR", "Zooms by FACTOR: 2 doubles the size, 0.5 halves it.", |a| Ok(Msg::Zoom(a.number(0)? as f32)))
+        .add("fit", "Fits the whole picture in the window.", || Msg::Fit)
+        .add("actual-size", "Shows the picture at its actual size.", || Msg::Actual)
+        .add("turn.right", "Turns the picture a quarter turn clockwise.", || Msg::Turn(1))
+        .add("turn.left", "Turns the picture a quarter turn anticlockwise.", || Msg::Turn(3))
+        .add("play-pause", "Pauses an animated picture, or plays it again.", || Msg::PlayPause)
+        .add("reveal", "Shows the picture in its folder.", || Msg::Reveal)
+        .add("trash", "Moves the picture to the Trash.", || Msg::Trash)
+        .event("opened", "path, width, height, frames", "A picture was read and is showing; frames is 0 for a still one.")
+        .event("unreadable", "path, error", "A picture could not be read.")
+        .event("trashed", "path", "A picture was moved to the Trash.")
+        .desktop(Msg::Desktop)
 }
 
 /// The pictures beside `path`, and where `path` is among them. A folder
@@ -157,7 +188,7 @@ fn siblings(path: &Path) -> (Vec<PathBuf>, usize) {
 impl Photos {
     fn new(path: Option<PathBuf>) -> Self {
         let (files, index) = path.as_deref().map(siblings).unwrap_or_default();
-        Self { desktop: Desktop::load(), files, index, current: None, loading: None, error: None, view: View::FIT, frame: 0, playing: true, viewer: Size::new(800.0, 500.0), status: None, proxy: None }
+        Self { desktop: Desktop::load(), control: Control::new(commands()), files, index, current: None, loading: None, error: None, view: View::FIT, frame: 0, playing: true, viewer: Size::new(800.0, 500.0), status: None, proxy: None }
     }
 
     fn path(&self) -> Option<&PathBuf> {
@@ -216,6 +247,7 @@ impl App for Photos {
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
+        self.control.start(proxy.clone());
         self.proxy = Some(proxy);
         self.load();
     }
@@ -232,6 +264,9 @@ impl App for Photos {
     }
 
     fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
+        if let Some(m) = self.control.on_key(k, None) {
+            return Some(m);
+        }
         match &k.key {
             Key::Left | Key::PageUp => Some(Msg::Step(-1)),
             Key::Right | Key::PageDown | Key::Space => Some(Msg::Step(1)),
@@ -269,8 +304,12 @@ impl App for Photos {
                 self.loading = None;
                 self.view = View::FIT;
                 match result {
-                    Ok(decoded) => self.current = Some(decoded),
+                    Ok(decoded) => {
+                        self.control.emit("opened", json!({ "path": path, "width": decoded.width, "height": decoded.height, "frames": decoded.frames.len() }));
+                        self.current = Some(decoded);
+                    }
                     Err(e) => {
+                        self.control.emit("unreadable", json!({ "path": path, "error": e }));
                         self.current = None;
                         self.error = Some(e);
                     }
@@ -303,6 +342,7 @@ impl App for Photos {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 match move_to_trash(&path) {
                     Ok(_) => {
+                        self.control.emit("trashed", json!({ "path": path }));
                         self.files.remove(self.index);
                         self.index = self.index.min(self.files.len().saturating_sub(1));
                         self.current = None;
@@ -315,8 +355,22 @@ impl App for Photos {
             Msg::Desktop(m) => {
                 self.desktop.update(m);
             }
+            Msg::Open(path) => {
+                let path = std::path::absolute(&path).unwrap_or(path);
+                if !path.exists() {
+                    self.status = Some((Tone::Bad, format!("{} does not exist.", path.display())));
+                    return;
+                }
+                (self.files, self.index) = siblings(&path);
+                self.status = None;
+                self.load();
+            }
             Msg::Poll => {
                 self.desktop.poll();
+                self.control.poll();
+                if let Some(e) = self.control.take_failure() {
+                    self.status = Some((Tone::Bad, e));
+                }
             }
         }
     }
@@ -573,6 +627,25 @@ mod tests {
 
     const IMAGE: Size = Size { w: 2000.0, h: 1000.0 };
     const VIEWER: Size = Size { w: 1000.0, h: 800.0 };
+
+    #[test]
+    fn every_command_without_arguments_resolves() {
+        use neo_desktop::control::Invocation;
+        let all = commands();
+        for info in all.commands().filter(|i| i.args.is_empty()) {
+            assert!(all.resolve(&Invocation::new(&info.name)).is_ok(), "{} does not resolve", info.name);
+        }
+    }
+
+    #[test]
+    fn open_takes_a_path_and_step_a_number() {
+        use neo_desktop::control::Invocation;
+        let all = commands();
+        let run = |v: serde_json::Value| all.resolve(&Invocation::from_value(&v).unwrap());
+        assert!(matches!(run(json!(["photos.open", "/tmp/a.png"])), Ok(Msg::Open(p)) if p == Path::new("/tmp/a.png")));
+        assert!(matches!(run(json!(["photos.step", "-2"])), Ok(Msg::Step(-2))));
+        assert!(run(json!("photos.open")).is_err(), "open needs a path");
+    }
 
     #[test]
     fn fits_without_magnifying() {

@@ -2,7 +2,7 @@
 
 Views pictures: scroll or pinch to zoom, drag to pan, rotate, and step through the folder. PNG, JPEG, GIF, WebP, BMP, TIFF and ICO everywhere, playing animated GIFs and WebPs; on macOS also HEIC and anything else the system reads.
 
-Part of [Neo](https://github.com/neo-desk/toolkit), whose toolkit and shared parts it takes at the tag named in `Cargo.toml`.
+Part of [Neo](https://github.com/neo-desk/toolkit), whose toolkit and shared parts it takes at the revision named in `Cargo.toml`.
 
 ```sh
 cargo run                         # run it from here
