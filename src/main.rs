@@ -811,6 +811,14 @@ fn snapshots(dir: PathBuf) {
 mod tests {
     use super::*;
 
+    /// NeoToolbox's Restart button. Photos holds nothing that a restart
+    /// would lose, so it restarts at once.
+    #[test]
+    fn neotoolbox_can_ask_photos_to_restart() {
+        use neo_desktop::control::Invocation;
+        assert!(matches!(commands().resolve(&Invocation::new("photos.updates.restart")), Ok(Msg::Desktop(DesktopMsg::Restart))));
+    }
+
     const IMAGE: Size = Size { w: 2000.0, h: 1000.0 };
     const VIEWER: Size = Size { w: 1000.0, h: 800.0 };
 
