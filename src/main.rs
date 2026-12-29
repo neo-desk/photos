@@ -25,7 +25,7 @@ use std::time::Instant;
 use neo::frp::{self, Behavior, Sink, Time};
 use neo::prelude::*;
 use neo::{Cx, CursorIcon, DrawCx, Event, EventCx, Image, Inputs, Key, KeyEvent, Limits, Outputs, Point, PointerButton, Reactive, Rect, Size, Status, Widget};
-use neo_desktop::control::Commands;
+use neo_desktop::control::{Commands, Effect, Reply};
 use neo_desktop::fs::{has_extension, human_size, move_to_trash, natural_cmp, reveal, IMAGE_EXTENSIONS};
 use neo_desktop::reactive::Shared;
 use neo_desktop::ui::notice;
@@ -123,6 +123,8 @@ enum Msg {
     /// Show this picture, or the first of this folder, with the others
     /// beside it to walk through.
     Open(PathBuf),
+    /// `photos.showing`, answered through its reply.
+    Showing(Reply),
     /// The Settings entry and panel every Neo app has.
     Desktop(DesktopMsg),
 }
@@ -131,23 +133,39 @@ enum Msg {
 /// file, a hook, or `neo run photos.…`.
 fn commands() -> Commands<Msg> {
     Commands::new("neo-photos", "photos")
-        .with("open", "PATH", "Shows the picture at PATH, or the first picture of the folder PATH, with the pictures beside it to walk through.", |a| Ok(Msg::Open(a.path(0)?)))
+        .with("open", "path: path", "Shows the picture at the path, or the first picture of the folder there, with the pictures beside it to walk through.", |a| Ok(Msg::Open(a.path(0)?)))
+        .effect(Effect::Change)
         .add("next", "Shows the next picture in the folder.", || Msg::Step(1))
+        .effect(Effect::Change)
         .add("previous", "Shows the picture before this one in the folder.", || Msg::Step(-1))
-        .with("step", "N", "Moves N pictures on through the folder, or back if N is negative.", |a| Ok(Msg::Step(a.number(0)? as isize)))
+        .effect(Effect::Change)
+        .with("step", "n: integer", "Moves n pictures on through the folder, or back if n is negative.", |a| Ok(Msg::Step(a.number(0)? as isize)))
+        .effect(Effect::Change)
         .add("zoom.in", "Magnifies the picture a step.", || Msg::Zoom(STEP))
+        .effect(Effect::Change)
         .add("zoom.out", "Shrinks the picture a step.", || Msg::Zoom(1.0 / STEP))
-        .with("zoom", "FACTOR", "Zooms by FACTOR: 2 doubles the size, 0.5 halves it.", |a| Ok(Msg::Zoom(a.number(0)? as f32)))
+        .effect(Effect::Change)
+        .with("zoom", "factor: number", "Zooms by the factor: 2 doubles the size, 0.5 halves it.", |a| Ok(Msg::Zoom(a.number(0)? as f32)))
+        .effect(Effect::Change)
         .add("fit", "Fits the whole picture in the window.", || Msg::Fit)
+        .effect(Effect::Change)
         .add("actual-size", "Shows the picture at its actual size.", || Msg::Actual)
+        .effect(Effect::Change)
         .add("turn.right", "Turns the picture a quarter turn clockwise.", || Msg::Turn(1))
+        .effect(Effect::Change)
         .add("turn.left", "Turns the picture a quarter turn anticlockwise.", || Msg::Turn(3))
+        .effect(Effect::Change)
         .add("play-pause", "Pauses an animated picture, or plays it again.", || Msg::PlayPause)
+        .effect(Effect::Change)
         .add("reveal", "Shows the picture in its folder.", || Msg::Reveal)
+        .effect(Effect::Change)
         .add("trash", "Moves the picture to the Trash.", || Msg::Trash)
-        .event("opened", "path, width, height, frames", "A picture was read and is showing; frames is 0 for a still one.")
-        .event("unreadable", "path, error", "A picture could not be read.")
-        .event("trashed", "path", "A picture was moved to the Trash.")
+        .effect(Effect::Change)
+        .query("showing", "", "{path: path, number: integer, count: integer, width?: integer, height?: integer}", "The picture showing, which of the folder's pictures it is (1 for the first) and how many there are, and its size in pixels once it has been read.", |_, reply| Ok(Msg::Showing(reply)))
+        .effect(Effect::Read)
+        .event("opened", "path: path, width: integer, height: integer, frames: integer", "A picture was read and is showing; frames is 0 for a still one.")
+        .event("unreadable", "path: path, error: text", "A picture could not be read.")
+        .event("trashed", "path: path", "A picture was moved to the Trash.")
         .desktop(Msg::Desktop)
 }
 
@@ -448,6 +466,19 @@ impl Reactive for Photos {
         shared.emit(&accepted.filter_map(|(path, r)| r.ok().map(|d| (path, d))), "opened", |(path, d)| json!({ "path": path, "width": d.width, "height": d.height, "frames": d.frames.len() }));
         shared.emit(&accepted.filter_map(|(path, r)| r.err().map(|e| (path, e))), "unreadable", |(path, e)| json!({ "path": path, "error": e }));
         shared.emit(&trashed.filter_map(|(path, r)| r.ok().map(|()| path)), "trashed", |path| json!({ "path": path }));
+
+        // `photos.showing`: the picture the walk is on, and its size once
+        // it has been read (until then the one on screen is the last).
+        only(ui, |m| if let Msg::Showing(r) = m { Some(r) } else { None })
+            .snapshot(&folder.zip(&picture, |f, p| (f, p)), |reply, now| (reply, now))
+            .listen(|(reply, (folder, picture))| match folder.path() {
+                Some(path) => {
+                    let read = picture.current.as_ref().filter(|_| picture.loading.is_none());
+                    reply.send(json!({ "path": path, "number": folder.index + 1, "count": folder.files.len(), "width": read.map(|d| d.width), "height": read.map(|d| d.height) }));
+                }
+                None => reply.fail("No picture is showing."),
+            })
+            .forever();
 
         // How the picture sits: a fold over the changes to it, each worked
         // out for the picture and the viewer as they are.
@@ -816,7 +847,7 @@ mod tests {
     #[test]
     fn neotoolbox_can_ask_photos_to_restart() {
         use neo_desktop::control::Invocation;
-        assert!(matches!(commands().resolve(&Invocation::new("photos.updates.restart")), Ok(Msg::Desktop(DesktopMsg::Restart))));
+        assert!(matches!(commands().resolve(&Invocation::new("photos.updates.restart")), Ok(Msg::Desktop(DesktopMsg::RestartNow))));
     }
 
     const IMAGE: Size = Size { w: 2000.0, h: 1000.0 };
@@ -839,6 +870,57 @@ mod tests {
         assert!(matches!(run(json!(["photos.open", "/tmp/a.png"])), Ok(Msg::Open(p)) if p == Path::new("/tmp/a.png")));
         assert!(matches!(run(json!(["photos.step", "-2"])), Ok(Msg::Step(-2))));
         assert!(run(json!("photos.open")).is_err(), "open needs a path");
+    }
+
+    #[test]
+    fn every_command_says_its_types_and_what_it_does() {
+        let all = commands();
+        for info in all.commands() {
+            assert!(info.params.is_some(), "{} has no types", info.name);
+            assert!(info.effect.is_some(), "{} does not say what it does", info.name);
+        }
+        for event in all.events() {
+            assert!(event.params.iter().all(|p| p.ty != neo_desktop::control::Type::Any), "{} has a field with no type", event.name);
+        }
+    }
+
+    #[test]
+    fn a_typed_command_refuses_a_bad_argument_with_a_reason() {
+        use neo_desktop::control::Invocation;
+        let all = commands();
+        let run = |v: serde_json::Value| all.resolve(&Invocation::from_value(&v).unwrap());
+        let why = run(json!(["photos.step", "1.5"])).expect_err("a step is a whole number");
+        assert!(why.contains("argument 1 (n) should be a whole number"), "{why}");
+        let why = run(json!(["photos.zoom", "big"])).expect_err("a zoom is a number");
+        assert!(why.contains("argument 1 (factor) should be a number"), "{why}");
+        let why = run(json!(["photos.open"])).expect_err("open needs a path");
+        assert!(why.contains("needs a path as its argument 1 (path)"), "{why}");
+    }
+
+    #[test]
+    fn the_showing_query_answers_with_the_picture_and_where_it_is_in_the_folder() {
+        use neo_desktop::control::Invocation;
+        let dir = std::env::temp_dir().join(format!("neo-photos-showing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            sample(12, 8).save_with_format(dir.join(name), image::ImageFormat::Png).unwrap();
+        }
+        let mut h = harness(Photos::new(Some(dir.join("b.png"))));
+        wait_for_picture(&mut h);
+        let ask = |h: &mut neo::testing::ReactiveHarness<Photos>| {
+            let (m, answer) = h.app().handle().shared.control.with(|c| c.commands().resolve_asking(&Invocation::new("photos.showing"))).unwrap();
+            h.app_mut().send(m);
+            answer.expect("photos.showing is a query").wait()
+        };
+        assert_eq!(ask(&mut h), Ok(json!({ "path": dir.join("b.png"), "number": 2, "count": 3, "width": 12, "height": 8 })));
+        // While the next is read, its size is not known yet.
+        h.app_mut().send(Msg::Step(1));
+        assert_eq!(ask(&mut h), Ok(json!({ "path": dir.join("c.png"), "number": 3, "count": 3 })));
+        // With nothing to show, it says so.
+        let mut h = harness(Photos::new(None));
+        assert_eq!(ask(&mut h), Err("No picture is showing.".to_owned()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
